@@ -1,154 +1,117 @@
+// Image encoding with llama.cpp's mtmd and the model's mmproj, so that Citron
+// can place image embeddings in a prompt. The text model given to mtmd is the
+// vocabulary-only model that Citron::Vocab already holds.
 #include "bindings.h"
 #undef DEPRECATED
 #include "llama.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 
-// Image input through llama.cpp's mtmd on the CPU: decode the file, run the
-// vision encoder and projector, and hand Ruby one embedding row per image
-// token together with each token's 2-D offset for M-RoPE.
+#include <string.h>
 
 static VALUE vision_class;
 
-static void free_context(void *ptr) {
-    mtmd_context **ctx = ptr;
-    if (*ctx) mtmd_free(*ctx);
-    xfree(ptr);
-}
-static const rb_data_type_t context_type = {
-    "Citron::Vision::Context", {NULL, free_context}, NULL, NULL, RUBY_TYPED_FREE_IMMEDIATELY
+struct vision {
+    mtmd_context *ctx;
+    long width; // floats per embedding row: the text model's input width
 };
 
-static mtmd_context *context(VALUE value) {
-    mtmd_context **ptr;
-    TypedData_Get_Struct(value, mtmd_context *, &context_type, ptr);
-    if (!*ptr) rb_raise(rb_eIOError, "vision encoder is closed");
-    return *ptr;
+static void free_vision(void *ptr) {
+    struct vision *v = ptr;
+    if (v->ctx) mtmd_free(v->ctx);
+    xfree(ptr);
 }
 
-// mtmd prints every tensor while loading; keep warnings and errors only
-// (CITRON_LLAMA_LOG=1 shows everything, as for the vocabulary).
-static enum ggml_log_level last_level = GGML_LOG_LEVEL_INFO;
-static void quiet_log(enum ggml_log_level level, const char *text, void *data) {
-    (void) data;
-    if (level != GGML_LOG_LEVEL_CONT) last_level = level;
-    if (last_level == GGML_LOG_LEVEL_WARN || last_level == GGML_LOG_LEVEL_ERROR) fputs(text, stderr);
+static const rb_data_type_t vision_type = {
+    "Citron::Vision", {NULL, free_vision}, NULL, NULL, RUBY_TYPED_FREE_IMMEDIATELY
+};
+
+static struct vision *vision(VALUE value) {
+    struct vision *v;
+    TypedData_Get_Struct(value, struct vision, &vision_type, v);
+    if (!v->ctx) rb_raise(rb_eIOError, "vision encoder is closed");
+    return v;
 }
 
-static VALUE vision_open(VALUE self, VALUE path, VALUE vocab, VALUE threads) {
-    (void) self;
-    const char *verbose = getenv("CITRON_LLAMA_LOG");
-    if (!verbose || strcmp(verbose, "1") != 0) mtmd_helper_log_set(quiet_log, NULL);
+static void free_bitmap(struct mtmd_helper_bitmap_wrapper *w) {
+    if (w->bitmap) mtmd_bitmap_free(w->bitmap);
+    if (w->video_ctx) mtmd_helper_video_free(w->video_ctx);
+}
+
+static VALUE vision_open(VALUE self, VALUE path, VALUE vocab, VALUE width, VALUE threads) {
     struct mtmd_context_params params = mtmd_context_params_default();
     params.use_gpu = false;
+    params.use_mmap = true;
+    params.n_threads = NUM2INT(threads);
     params.print_timings = false;
     params.warmup = false;
-    params.n_threads = NUM2INT(threads);
-    mtmd_context **ctx;
-    VALUE result = TypedData_Make_Struct(vision_class, mtmd_context *, &context_type, ctx);
-    *ctx = mtmd_init_from_file(StringValueCStr(path), citron_vocab_model(vocab), params);
-    if (!*ctx) rb_raise(rb_eIOError, "could not open the vision projector");
-    if (!mtmd_support_vision(*ctx)) rb_raise(rb_eArgError, "the projector has no vision encoder");
-    if (!mtmd_decode_use_mrope(*ctx)) rb_raise(rb_eArgError, "expected an M-RoPE vision projector");
+    struct vision *v;
+    VALUE result = TypedData_Make_Struct(vision_class, struct vision, &vision_type, v);
+    const struct llama_model *model = citron_vocab_model(vocab);
+    // a vocabulary-only model does not know its width, so the caller gives it
+    v->width = NUM2LONG(width);
+    v->ctx = mtmd_init_from_file(StringValueCStr(path), model, params);
+    if (!v->ctx) rb_raise(rb_eIOError, "could not open the vision encoder");
+    if (!mtmd_support_vision(v->ctx)) rb_raise(rb_eArgError, "the mmproj has no vision encoder");
     return result;
 }
 
 static VALUE vision_close(VALUE self, VALUE value) {
-    (void) self;
-    mtmd_context **ptr;
-    TypedData_Get_Struct(value, mtmd_context *, &context_type, ptr);
-    if (*ptr) mtmd_free(*ptr);
-    *ptr = NULL;
+    struct vision *v;
+    TypedData_Get_Struct(value, struct vision, &vision_type, v);
+    if (v->ctx) mtmd_free(v->ctx);
+    v->ctx = NULL;
     return Qnil;
 }
 
-struct encode_job {
-    mtmd_context *ctx;
-    const unsigned char *data;
-    size_t size;
-    int width;
-    int status;
-    size_t tokens;
-    int32_t n_pos;
-    float *rows;
-    int32_t *offsets;
-};
-
-// Runs without the GVL so the server keeps answering while the CPU encodes.
-static void *encode_without_gvl(void *arg) {
-    struct encode_job *job = arg;
-    struct mtmd_helper_bitmap_wrapper image =
-        mtmd_helper_bitmap_init_from_buf(job->ctx, job->data, job->size, false, mtmd_helper_init_opt_default());
-    if (!image.bitmap) { job->status = 1; return NULL; }
-    mtmd_input_chunks *chunks = mtmd_input_chunks_init();
-    const char *marker = mtmd_default_marker();
-    mtmd_input_text text = {marker, strlen(marker), false, true};
-    const mtmd_bitmap *bitmaps[1] = {image.bitmap};
-    if (mtmd_tokenize(job->ctx, chunks, &text, bitmaps, 1) != 0) job->status = 2;
-    const mtmd_input_chunk *found = NULL;
-    for (size_t i = 0; !job->status && i < mtmd_input_chunks_size(chunks); i++) {
-        const mtmd_input_chunk *chunk = mtmd_input_chunks_get(chunks, i);
-        if (mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_IMAGE) found = chunk;
-    }
-    if (!job->status && !found) job->status = 3;
-    if (!job->status && mtmd_encode_chunk(job->ctx, found) != 0) job->status = 4;
-    if (!job->status) {
-        const mtmd_image_tokens *tokens = mtmd_input_chunk_get_tokens_image(found);
-        job->tokens = mtmd_input_chunk_get_n_tokens(found);
-        job->n_pos = mtmd_input_chunk_get_n_pos(found);
-        size_t bytes = job->tokens * (size_t) job->width * sizeof(float);
-        job->rows = malloc(bytes);
-        job->offsets = malloc(job->tokens * 2 * sizeof(int32_t));
-        if (!job->rows || !job->offsets) {
-            job->status = 5;
-        } else {
-            memcpy(job->rows, mtmd_get_output_embd(job->ctx), bytes);
-            for (size_t i = 0; i < job->tokens; i++) {
-                struct mtmd_decoder_pos pos = mtmd_image_tokens_get_decoder_pos(tokens, 0, i);
-                job->offsets[2*i] = pos.y;
-                job->offsets[2*i+1] = pos.x;
-            }
-        }
-    }
-    mtmd_input_chunks_free(chunks);
-    mtmd_bitmap_free(image.bitmap);
-    if (image.video_ctx) mtmd_helper_video_free(image.video_ctx);
-    return NULL;
-}
-
-// Returns [rows (float32, tokens x width), offsets (int32 pairs: row, column), n_pos].
-static VALUE vision_encode(VALUE self, VALUE handle, VALUE bytes, VALUE width) {
-    (void) self;
+// Returns [embeddings, positions, n_pos, id]: float32 rows of the model's
+// input width, one per image token; uint32 (t, y, x) per token relative to
+// the image's first position; the positions the image advances; and the
+// image's SHA-256 in hex.
+static VALUE vision_encode(VALUE self, VALUE value, VALUE bytes) {
+    struct vision *v = vision(value);
+    mtmd_context *ctx = v->ctx;
     StringValue(bytes);
-    struct encode_job job = {context(handle), (const unsigned char *) RSTRING_PTR(bytes), (size_t) RSTRING_LEN(bytes),
-                             NUM2INT(width), 0, 0, 0, NULL, NULL};
-    VALUE keep = rb_str_new_frozen(bytes);
-    job.data = (const unsigned char *) RSTRING_PTR(keep);
-    rb_thread_call_without_gvl(encode_without_gvl, &job, RUBY_UBF_IO, NULL);
-    RB_GC_GUARD(keep);
-    if (job.status) {
-        free(job.rows);
-        free(job.offsets);
-        static const char *reasons[] = {"", "could not decode the image", "could not preprocess the image",
-                                        "the projector produced no image tokens", "the vision encoder failed",
-                                        "out of memory"};
-        rb_raise(rb_eArgError, "%s", reasons[job.status]);
+    struct mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
+    struct mtmd_helper_bitmap_wrapper bitmap =
+        mtmd_helper_bitmap_init_from_buf(ctx, (const unsigned char *)RSTRING_PTR(bytes), RSTRING_LEN(bytes), false, opt);
+    if (!bitmap.bitmap) rb_raise(rb_eArgError, "could not decode the image");
+    const mtmd_bitmap *bitmaps[] = {bitmap.bitmap};
+    mtmd_input_text text = {mtmd_default_marker(), strlen(mtmd_default_marker()), false, true};
+    mtmd_input_chunks *chunks = mtmd_input_chunks_init();
+    int32_t status = mtmd_tokenize(ctx, chunks, &text, bitmaps, 1);
+    const mtmd_input_chunk *image = NULL;
+    for (size_t i = 0; status == 0 && i < mtmd_input_chunks_size(chunks); ++i) {
+        const mtmd_input_chunk *chunk = mtmd_input_chunks_get(chunks, i);
+        if (mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_IMAGE) image = chunk;
     }
-    VALUE rows = rb_str_new((const char *) job.rows, (long) (job.tokens * (size_t) job.width * sizeof(float)));
-    VALUE offsets = rb_str_new((const char *) job.offsets, (long) (job.tokens * 2 * sizeof(int32_t)));
-    free(job.rows);
-    free(job.offsets);
-    return rb_ary_new_from_args(3, rows, offsets, INT2NUM(job.n_pos));
+    if (!image || mtmd_encode_chunk(ctx, image) != 0) {
+        mtmd_input_chunks_free(chunks);
+        free_bitmap(&bitmap);
+        rb_raise(rb_eRuntimeError, "could not encode the image");
+    }
+    size_t n = mtmd_input_chunk_get_n_tokens(image);
+    const mtmd_image_tokens *tokens = mtmd_input_chunk_get_tokens_image(image);
+    VALUE embeddings = rb_str_new((const char *)mtmd_get_output_embd(ctx), (long)(n * v->width * sizeof(float)));
+    VALUE positions = rb_str_new(NULL, (long)(n * 3 * sizeof(uint32_t)));
+    uint32_t *pos = (uint32_t *)RSTRING_PTR(positions);
+    for (size_t i = 0; i < n; ++i) {
+        struct mtmd_decoder_pos p = mtmd_image_tokens_get_decoder_pos(tokens, 0, i);
+        pos[i * 3] = p.t;
+        pos[i * 3 + 1] = p.y;
+        pos[i * 3 + 2] = p.x;
+    }
+    VALUE result = rb_ary_new_from_args(4, embeddings, positions, INT2NUM(mtmd_input_chunk_get_n_pos(image)),
+                                        rb_str_new_cstr(mtmd_image_tokens_get_id(tokens)));
+    mtmd_input_chunks_free(chunks);
+    free_bitmap(&bitmap);
+    return result;
 }
 
 void citron_init_vision(VALUE citron) {
-    VALUE mod = rb_define_module_under(citron, "Vision");
-    vision_class = rb_define_class_under(mod, "Context", rb_cObject);
+    vision_class = rb_define_class_under(citron, "Vision", rb_cObject);
     rb_undef_alloc_func(vision_class);
-    rb_define_singleton_method(mod, "open_native", vision_open, 3);
-    rb_define_singleton_method(mod, "close_native", vision_close, 1);
-    rb_define_singleton_method(mod, "encode_native", vision_encode, 3);
+    rb_define_singleton_method(vision_class, "native_open", vision_open, 4);
+    rb_define_singleton_method(vision_class, "close", vision_close, 1);
+    rb_define_singleton_method(vision_class, "encode", vision_encode, 2);
 }

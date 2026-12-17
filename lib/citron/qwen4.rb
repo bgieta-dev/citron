@@ -2,7 +2,7 @@ require_relative 'kv_format'
 require_relative 'graph'
 require_relative 'sampling'
 require_relative 'langfix'
-require_relative 'vision'
+require_relative 'images'
 
 module Citron
   # Single-sequence Qwen4 trunk. Groups exchange four residual streams on device.
@@ -18,16 +18,15 @@ module Citron
     WIDE_WMMA_BATCH = Integer(ENV.fetch('CITRON_WIDE_WMMA_BATCH', '4096'))
     BACKBONE_MATRIX_FORMATS = %w[Q4_K Q5_K Q6_K IQ4_XS].map { |type| TILES.fetch(type).first }.freeze
     attr_reader :ple_input, :rope_input
-    # Each token's rope input: its (t, h, w) M-RoPE positions, then those of
-    # the first member of the four-key indexer pool that ends at it.
-    ROPE_WORDS = 6
 
     def self.prefill_batch(tokens, verifier: false, model: nil, capacity: nil, looped: nil)
       return 32 if tokens < 4096
       # Leave room for the two extra passes' KV and recurrent state at 256K.
       return 128 if looped
       if tokens >= 32_768 && model &&
-         model.metadata['general.file_type'] == 23 && model.metadata['general.name'] == 'Qwen4 35B A3B GSQ-RCO' &&
+         model.metadata['general.file_type'] == 23 &&
+         model.metadata.values_at('qwen4exp.embedding_length','qwen4exp.expert_feed_forward_length',
+                                  'qwen4exp.expert_count','qwen4exp.expert_used_count') == [2048,512,256,8] &&
          model.tensors['blk.0.ffn_gate_exps.weight']&.type == 'IQ2_XXS' &&
          model.tensors['blk.0.ffn_down_exps.weight']&.type == 'IQ3_S'
         return 4096
@@ -156,14 +155,21 @@ module Citron
     end
 
     def meta(key) = @model.metadata.fetch("qwen4exp.#{key}")
+
+    # Per token: its own rotary (t, h, w), then that of the first member of
+    # the four-key pool it completes. The shaders take pair k's angle from
+    # component k%3, which matches interleaved sections [11, 11, 10] of 64.
+    ROPE_WORDS = 6
+    def rope_position
+      @rope_input ||= begin
+        unless meta('rope.dimension_sections').first(3) == [11,11,10] && meta('rope.dimension_count') == 64
+          raise 'unsupported multimodal RoPE sections'
+        end
+        alloc(ROPE_WORDS)
+      end
+    end
     def streams = meta('hyper_connection.count')
     def input_width = @emb * streams
-    def rope_position = (@rope_input ||= alloc(ROPE_WORDS))
-    def rope_sections
-      t,h,w = meta('rope.dimension_sections')
-      t | h << 8 | w << 16
-    end
-
     def extra_inputs
       inputs = @ple_input ? [[@ple_input,@emb]] : []
       inputs << [@rope_input,ROPE_WORDS] if @rope_input
@@ -208,6 +214,8 @@ module Citron
     # Selection for decode and target verification (qwen4_select.comp).
     SELECT_ROWS = 8
     SELECT_SCORE_GROUPS = 256
+    # STAGE 2 of qwen4_select.comp keeps per-tile counters for this many tiles.
+    SELECT_MAX_TILES = 1024
     def select_scratch_words(blocks) = 264 + 3*((blocks+255)/256) + 2*2048
 
     # Four dispatches selecting attention pools for `rows` rows, matching
@@ -237,8 +245,8 @@ module Citron
     QWEN4_FIELDS = {
       8=>[1,2,3], 21=>[1,3], 22=>[1,2,3], 23=>[1,2,3,4], 24=>[1,2,3],
       25=>[2,3], 26=>[1,2,3,4,7], 27=>[1,2,3,4], 28=>[1,2,3,6],
-      29=>[1,4,12], 30=>[1,3,4], 31=>[1,2,3,4], 32=>[1,2], 33=>[1,2,3,7], 34=>[1,7,8], 36=>[1,2], 41=>[1,3], 42=>[1,2],
-      43=>[1,3,4], 44=>[1,3,4], 45=>[1,4,12,13]
+      29=>[1,4,10], 30=>[1,3,4], 31=>[1,2,3,4], 32=>[1,2], 33=>[1,2,3,7], 34=>[1,7,8], 36=>[1,2], 41=>[1,3], 42=>[1,2],
+      43=>[1,3,4], 44=>[1,3,4], 45=>[1,4,10,13]
     }.freeze
     def token_fields(op) = QWEN4_FIELDS.fetch(op) { super }
     def serial_op?(op) = op == 28 || op == 29 || op == 34 || super
@@ -352,7 +360,7 @@ module Citron
         return
       end
       if kernel.zero? && args.first == 29 && args[13].zero? && first.zero? && count >= 32 && count % 4 == 0
-        params = args[1,8]+[count,args[12],args[11]]
+        params = args[1,8]+[count,args[10]]
         @prompt_dispatches << [prompt_kernel('qwen4_pool_prompt'),params.pack('L*').ljust(64,"\0"),count/4,1]
         return
       end
@@ -541,6 +549,12 @@ module Citron
       unit = RowUnit.new(first, last, emit, {}, tails)
       @row_units << unit
       unit
+    end
+
+    # Decode runs the fused sequence that #initialize builds after placement.
+    def extra_placement_schedules
+      fused = apply_row_units(@dispatches, 1)
+      fused.equal?(@dispatches) ? [] : [['decode', fused]]
     end
 
     def apply_row_units(ops, rows, tails: false)
@@ -752,12 +766,12 @@ module Citron
       k = matrix('indexer.k_proj', x)
       query = alloc(width*heads)
       record(0, heads, 5, q, weight('indexer.q_norm.weight').first, query, width, width,
-             meta('rope.dimension_count'), rope_position, @eps, bits(meta('rope.freq_base')), rope_sections)
+             meta('rope.dimension_count'), rope_position, @eps, bits(meta('rope.freq_base')))
       pooled = reserve(blocks*width/2)
       @kv_layout << [pooled,width/2,pool]
       ring = state(pool*width)
       record(0, 1, 29, k, ring, pooled, @position, weight('indexer.k_norm.weight').first,
-             @eps, meta('rope.dimension_count'), bits(meta('rope.freq_base')), 0, 0, rope_sections, rope_position)
+             @eps, meta('rope.dimension_count'), bits(meta('rope.freq_base')), 0, view(rope_position,3))
       key_op = @dispatches.last
       # Verification rows build their rings in parallel (op 45).
       row_unit(key_op, key_op) do |stride, rows|
@@ -776,6 +790,7 @@ module Citron
       bins = reserve(tiles*256)
       record(0, tiles, 35, scores, bins, @position, budget/pool)
       tiles256 = (blocks+255)/256
+      raise ArgumentError, "context size must be at most #{SELECT_MAX_TILES*256*pool}" if tiles256 > SELECT_MAX_TILES
       ranked = reserve(1+2*tiles256)
       record(0, 1, 31, scores, selected, last, @position, budget/pool, bins, ranked)
       [39,40].each { |op| record(0,tiles256,op,scores,selected,ranked,@position,budget/pool) }
@@ -1117,7 +1132,6 @@ module Citron
       @heads = @sizes.size
       @multipliers,@offsets,@sizes = @multipliers.pack('Q*'),@offsets.pack('L*'),@sizes.pack('L*')
       @history = Array.new(depth, @eos)
-      @image_token = model.metadata.fetch('qwen4exp.ple.image_token_id', @eos)
       @main = Weights::MappedRows.new(model.path,@embedding)
       @shard = Weights::MappedRows.new(shard_path,@table)
     rescue StandardError
@@ -1125,39 +1139,44 @@ module Citron
       raise
     end
 
-    attr_reader :image_token
-
     def checkpoint = @history.dup
     def restore(history) = @history.replace(history)
 
     def next_token(id) = tokens([id])
 
     def tokens(ids)
-      raise ArgumentError, 'image tokens need write_inputs' if ids.any? { |id| Vision.virtual?(id) }
       packed,rows = ple_rows(ids)
       [@main.gather_packed(packed,@copies),@shard.gather_packed(rows)]
     end
 
-    def write_inputs(active,ids)
-      images = ids.each_index.select { |i| Vision.virtual?(ids[i]) }
-      @virtual = ids
-      ids = Vision.real_ids(ids,@image_token) unless images.empty?
-      packed,rows = ple_rows(ids)
+    # Image tokens (negative IDs, see Images) take <|image_pad|>'s PLE rows
+    # and their image's embedding in place of a token embedding.
+    def write_inputs(active,ids,images=nil)
+      plain = images ? Images.plain(ids) : ids
+      packed,rows = ple_rows(plain)
       graph,_,arena = active.first
       # A decode window can touch sixteen unrelated PLE rows per token.
       prefetch = ids.size <= 8
       @main.gather_packed(packed,@copies,prefetch:prefetch) { |bytes| arena.pointer(graph.input*4,bytes) }
-      unless images.empty?
-        # Image tokens take the projector's row in each residual stream.
+      if images
         width = @embedding.dims.first
-        images.each do |i|
-          image,index = Vision.lookup(@virtual[i])
-          raise 'image embedding width mismatch' unless image.row_bytes == width*4
-          arena[(graph.input+i*@copies*width)*4,image.row_bytes*@copies] = image.row(index)*@copies
+        ids.each_with_index do |id,j|
+          next unless id.negative?
+          row = images.row(id) * @copies
+          arena[(graph.input+j*width*@copies)*4,row.bytesize] = row
         end
       end
       active.each do |g,_,dst|
         @shard.gather_packed(rows,prefetch:prefetch) { |bytes| dst.pointer(g.ple_input*4,bytes) } if g.ple_input
+      end
+    end
+
+    # Rotary positions go to every group that has rotary ops.
+    def self.write_rope(active,words,head: true)
+      active.each do |g,_,arena|
+        next unless g.rope_input
+        next if !head && g==active.last.first
+        arena[g.rope_input*4,words.bytesize] = words
       end
     end
 
@@ -1173,6 +1192,7 @@ module Citron
     private :ple_rows
 
     def advance_history(id)
+      id = Images::TOKEN if id.negative?
       @history.unshift(id).pop
       @history.fill(@eos) if id == @eos
     end

@@ -38,7 +38,7 @@ parser = OptionParser.new do |opts|
   end
   opts.on('--model PATH', 'Target GGUF (first shard, required)') { |path| model = path }
   opts.on('--context-size N', Integer, 'Context capacity in tokens (default 262144)') { |n| context_size = n }
-  opts.on('--gpu INDEX', Integer, 'Vulkan GPU index (default: first RDNA3 or RDNA4 Radeon)') do |index|
+  opts.on('--gpu INDEX', Integer, 'Vulkan GPU index (default: an RX 7900 XTX, else another RDNA3 or RDNA4 Radeon)') do |index|
     raise OptionParser::InvalidArgument, 'GPU index must be nonnegative' if index.negative?
     gpu_index = index
   end
@@ -53,7 +53,7 @@ parser = OptionParser.new do |opts|
     request_defaults[:banned] = Set.new(File.read(file).scan(/\d+/).map(&:to_i))
   end
   opts.on('--max-output-tokens N', Integer, 'Output token cap (default remaining context)') { |n| limit = n }
-  opts.on('--seed N', Integer, 'Sampling seed (default 1, or 42 with --draft)') { |v| request_defaults[:seed] = v }
+  opts.on('--seed N', Integer, 'Sampling seed (default 1, or 42 with --draft; random per request with --listen)') { |v| request_defaults[:seed] = v }
   opts.on('--reasoning LEVEL', Citron::Sampling::EFFORTS, "Qwen4 effort: off, low, high, xhigh (default #{Citron::Sampling::DEFAULT_EFFORT})") { |v| request_defaults[:reasoning] = v }
   opts.on('--temperature N', Float, 'Sampling temperature (default 1.0, or 0.7 with reasoning off; 0 for greedy)') { |v| request_defaults[:temperature] = v }
   opts.on('--reasoning-temperature N', Float, 'Temperature during reasoning (defaults to --temperature)') { |v| request_defaults[:reasoning_temperature] = v }
@@ -68,13 +68,19 @@ parser = OptionParser.new do |opts|
     raise OptionParser::InvalidArgument, 'cache-sessions must be positive' unless v.positive?
     server_options[:cache_sessions] = v
   end
-  opts.on('--mmproj FILE', 'Vision projector GGUF: accept images, encoded on the CPU (server only)') { |v| server_options[:mmproj] = v }
-  opts.on('--alias NAME', 'Model name served and accepted in requests (default: GGUF general.name)') { |v| server_options[:alias_name] = v }
-  opts.on('--heretic FILE', 'Overlay GGUF (tools/merge-lora --changed-only): alternate weights swapped in per request (server only)') { |v| server_options[:heretic] = v }
-  opts.on('--heretic-mode MODE', 'auto (default: retry refusals with the overlay), heretic or normal; the model <alias>-heretic always uses it') { |v| server_options[:heretic_mode] = v }
-  opts.on('--cache-ram MIB', Integer, 'Host cache payload budget in MiB (default 8192)') do |v|
-    raise OptionParser::InvalidArgument, 'cache-ram must be nonnegative' if v.negative?
+  opts.on('--cache-storage MODE', %w[file ram], 'Prompt cache storage: file or ram (default ram)') do |v|
+    server_options[:cache_storage] = v.to_sym
+  end
+  opts.on('--cache-size MIB', Integer, 'Prompt cache budget in MiB (default 8192)') do |v|
+    raise OptionParser::InvalidArgument, 'cache-size must be nonnegative' if v.negative?
     server_options[:cache_ram] = v
+  end
+  opts.on('--model-id NAME', '--alias NAME', 'Model ID reported by the API (default: the GGUF general.name)') { |v| server_options[:model_id] = v }
+  opts.on('--heretic FILE', 'Overlay GGUF (tools/merge-lora --changed-only): alternate weights swapped in per request') { |v| server_options[:heretic] = v }
+  opts.on('--heretic-mode MODE', 'auto (default: retry refusals with the overlay), heretic or normal; the model <model-id>-heretic always uses it') { |v| server_options[:heretic_mode] = v }
+  opts.on('--mmproj FILE', 'Accept images, encoded with this vision projector GGUF (default off)') do |file|
+    raise OptionParser::InvalidArgument, 'mmproj file not found' unless File.file?(file)
+    server_options[:mmproj] = file
   end
 
   opts.separator ''
