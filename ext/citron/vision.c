@@ -7,6 +7,8 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static VALUE vision_class;
@@ -38,7 +40,18 @@ static void free_bitmap(struct mtmd_helper_bitmap_wrapper *w) {
     if (w->video_ctx) mtmd_helper_video_free(w->video_ctx);
 }
 
+// mtmd prints every hyperparameter while loading; keep warnings and errors only
+// (CITRON_LLAMA_LOG=1 shows everything, as for the vocabulary).
+static enum ggml_log_level last_level = GGML_LOG_LEVEL_INFO;
+static void quiet_log(enum ggml_log_level level, const char *text, void *data) {
+    (void) data;
+    if (level != GGML_LOG_LEVEL_CONT) last_level = level;
+    if (last_level == GGML_LOG_LEVEL_WARN || last_level == GGML_LOG_LEVEL_ERROR) fputs(text, stderr);
+}
+
 static VALUE vision_open(VALUE self, VALUE path, VALUE vocab, VALUE width, VALUE threads) {
+    const char *verbose = getenv("CITRON_LLAMA_LOG");
+    if (!verbose || strcmp(verbose, "1") != 0) mtmd_helper_log_set(quiet_log, NULL);
     struct mtmd_context_params params = mtmd_context_params_default();
     params.use_gpu = false;
     params.use_mmap = true;

@@ -230,13 +230,13 @@ module Citron
 
     def read_weight(ctx, name)
       raise 'no staging range for weight transfers' unless @swap_scratch
-      Compute.transfer_kv(ctx, @weights.fetch(name).first*4, *@swap_scratch, weight_slot_bytes(name), nil)
+      Compute.transfer_kv(ctx, @weights.fetch(name).first*4, *@swap_scratch, weight_slot_bytes(name), nil, nil, false)
     end
 
     def write_weight(ctx, name, data)
       raise 'no staging range for weight transfers' unless @swap_scratch
       raise ArgumentError, "#{name}: wrong size" unless data.bytesize == weight_slot_bytes(name)
-      Compute.transfer_kv(ctx, @weights.fetch(name).first*4, *@swap_scratch, data.bytesize, data)
+      Compute.transfer_kv(ctx, @weights.fetch(name).first*4, *@swap_scratch, data.bytesize, data, nil, true)
     end
 
     private
