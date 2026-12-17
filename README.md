@@ -80,7 +80,7 @@ Citron does not apply LoRA adapters at run time. `tools/merge-lora` bakes a llam
 
 `--heretic OVERLAY.gguf` (server only) loads the base model plus an overlay made by `merge-lora --changed-only`, for example the tensors that an abliteration LoRA changes. The server keeps both versions of those tensors in host memory, in device layout, and rewrites them on the GPU between requests. This takes about 7 ms for 27 MiB and uses no extra VRAM. Prompt-cache sessions are kept apart by weight set, and output is byte for byte identical to serving the merged model.
 
-- The model `<alias>-heretic` (also listed in `/v1/models`), or `"heretic": true` in a request, uses the overlay.
+- The model `<model-id>-heretic` (also listed in `/v1/models`), or `"heretic": true` in a request, uses the overlay.
 - `--heretic-mode auto` (the default) answers with the base weights. Reasoning streams live, but the answer is held back for its first 300 characters, a tool call, or the end. If it opens with a refusal, the request runs again on the overlay. A conversation that holds an overlay reply stays on the overlay.
 
 Measured with `rockerBOO/Qwen4-35B-A3B-heretic-ara-lora` `v2/trial-38` on an RX 9070 XT (128K, DFlash2, k8v4 cache):
@@ -91,22 +91,25 @@ Measured with `rockerBOO/Qwen4-35B-A3B-heretic-ara-lora` `v2/trial-38` on an RX 
 | Coding tasks passed | 88% | 77% (147/192) | 94% (181/192, the guard never fired) |
 | Decode | ~300 tok/s | ~320 tok/s | ~300 tok/s |
 
+#### Upstream merge of 2026-12-17
+
+Measured with the fork's default server setup (128K, DFlash2, `--kv-cache k8v4`, heretic auto, `--mmproj`, bans) on an RX 9070 XT, before (1117a9d) and after merging upstream:
+
+| | Before | After |
+|---|---:|---:|
+| 12 seeded answers | reference | byte for byte identical |
+| Coding tasks passed (2 × 96, alternated) | 164/192 | 165/192 |
+| Decode, coding tasks | 295–300 tok/s | 294–298 tok/s |
+| Prefill, 119,490-token prompt (code found) | 3,295 tok/s | 3,896 tok/s |
+| Peak VRAM while loading | 16,247 MiB | 15,835 MiB |
+| VRAM / GTT while serving | 15,828 / 458 MiB | 15,835 / 458 MiB |
+| GPU ready on the first request | 9.2 s | 4.6 s |
+
+The staging copy now goes to system memory, so GTT peaks at about 3.2 GB for a few seconds while loading, instead of VRAM. Messages may now mention `<|im_end|>` and other control tokens (upstream 3b5115c); before, the server refused them.
+
 #### Image input
 
-`--mmproj FILE` lets the server read images, with the Qwen4 vision projector (for example unsloth's `mmproj-F16.gguf`). llama.cpp's mtmd runs the vision encoder on the CPU, so images take no VRAM and 128K still fits in 16 GB. A 475-token image (800×600) encodes in about 4 s with 8 threads (`CITRON_VISION_THREADS`). Chat messages accept OpenAI `image_url` parts with a base64 `data:` URL; remote URLs are not fetched.
-
-Image tokens use interleaved M-RoPE as in llama.cpp: a token at row y, column x of an image starting at position p sits at (p, p+y, p+x), and the text after the image resumes at p + max(rows, columns). The KV cache stays indexed by token, so causal order inside an image is raster order. The indexer's pooled keys are rotated to the M-RoPE position of their first member. The same image keeps the same token IDs for the life of the server, so continuing a conversation reuses the cache, and a different image does not.
-
-Checked against llama.cpp with the same model, projector and prompt. Both count the same number of prompt tokens, and both read the same text. A grounding prompt with three shapes of known boxes is the test that separates correct positions from wrong ones:
-
-| | red square | green triangle | blue circle |
-|---|---|---|---|
-| Truth (0–1000) | 50, 67, 250, 333 | 750, 67, 950, 333 | 750, 667, 950, 933 |
-| Citron | 51, 67, 253, 334 | 748, 67, 952, 334 | 748, 663, 952, 935 |
-| llama.cpp | 51, 67, 251, 334 | 749, 67, 951, 334 | 749, 663, 951, 935 |
-| Citron, linear positions | 65, 67, 234, 312 | 689, 65, 898, 369 | 737, 380, 962, 673 |
-
-A plain description does not separate them: the encoder's own position embeddings let the model place the shapes even with swapped axes.
+Image input is upstream's (`--mmproj`, 33e70db and 0b57cfc), which replaced this fork's own implementation of the same design when the fork merged upstream on 2026-12-17. The fork adds only `vision: true` in `/props` when `--mmproj` is given, so the llama.cpp chat UI offers image upload. With 128K on a 16 GB card the encoder stays on the CPU and takes no VRAM. A grounding check with three shapes at known boxes (`red square`, `green triangle`, `blue circle`, 0–1000) puts each box within 4–6 of the truth on an RX 9070 XT.
 
 #### Keeping answers in one language
 
