@@ -1,5 +1,14 @@
 **Ports to other hardware, including macOS, are available; see the [wiki](https://github.com/kazuho/citron/wiki).**
 
+> **Branches of this fork.** Both follow upstream `main` and run on RDNA3 and RDNA4.
+>
+> | Branch | Contents | Use it for |
+> | --- | --- | --- |
+> | [`community`](https://github.com/gdexkarma/citron/tree/community) (default) | everything in `rdna4`, plus the fork's own features: `--kv-cache` (q8, k8v4, q4), `--heretic` and `--heretic-mode`, `--ban-tokens`, `tools/merge-lora`, DFlash2 at 128K on a 16 GB card | everyday use on an RX 9070 XT |
+> | [`rdna4`](https://github.com/gdexkarma/citron/tree/rdna4) | upstream `main` with the RDNA4 cooperative-matrix layout fix only (plus `--alias`, and `--prefill-batch` with `--listen`) | staying close to upstream |
+>
+> If an option in this README is missing from your build, you are probably on `rdna4`: check with `git branch --show-current` and switch with `git checkout community`. Report problems with the fork at [gdexkarma/citron/issues](https://github.com/gdexkarma/citron/issues), not upstream.
+
 # Citron
 
 Citron is a Ruby inference engine designed for long contexts and agentic work on a single Radeon RX 7900 XTX. It targets Qwen4-35B-A3B in the GSQ-RCO-IQ3_XXS quantization and defaults to a **256K-token context** (262,144 tokens shared by the prompt and response). Other RDNA3 cards are supported, provided that they have enough memory.
