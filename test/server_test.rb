@@ -123,6 +123,13 @@ class ServerTest < Minitest::Test
     assert_match(/cached tokens =\s+1\n/, log)
   end
 
+  def test_tool_choice_required_keeps_tools
+    tool = JSON.parse('{"type":"function","function":{"name":"f","parameters":{}}}')
+    chat = Citron::Chat.new([{'role'=>'user','content'=>'hi'}],[tool],'required')
+    assert_equal 1, chat.tools.size
+    assert_raises(ArgumentError) { Citron::Chat.new([{'role'=>'user','content'=>'hi'}],[],'forced') }
+  end
+
   def test_prompt_and_function_call
     schema = {type:'function',function:{name:'stock',parameters:{properties:{sku:{type:'string'},n:{type:'integer'}}}}}
     tool = JSON.parse(JSON.generate(schema))

@@ -20,7 +20,7 @@ module Citron
 
     def initialize(messages, tools, choice)
       raise ArgumentError, 'messages must be a nonempty array' unless messages.is_a?(Array) && !messages.empty?
-      raise ArgumentError, 'tool_choice must be auto or none' unless %w[auto none].include?(choice)
+      raise ArgumentError, 'tool_choice must be auto, none or required' unless %w[auto none required].include?(choice)
       raise ArgumentError, 'tools must be an array' unless tools.is_a?(Array)
       @messages = messages
       @tools = choice == 'none' ? [] : tools
